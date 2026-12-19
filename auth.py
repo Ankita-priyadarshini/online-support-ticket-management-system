@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from models import User
 
+from models import SupportTicket
 
 HASH_ITERATIONS = 600_000
 
@@ -117,3 +118,28 @@ def require_admin(
         )
 
     return current_user
+
+def ensure_ticket_access(
+    ticket: SupportTicket | None,
+    current_user: User
+) -> SupportTicket:
+
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found"
+        )
+
+    if (
+        current_user.role != "admin"
+        and ticket.user_id != current_user.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "You do not have permission "
+                "to access this resource"
+            )
+        )
+
+    return ticket
