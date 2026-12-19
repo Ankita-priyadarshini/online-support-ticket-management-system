@@ -1,17 +1,35 @@
-from fastapi import FastAPI
-from starlette.middleware.sessions import SessionMiddleware
-
-from config import settings
-
 from contextlib import asynccontextmanager
 
-from database import Base, engine
-import models
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    status
+)
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from starlette.middleware.sessions import SessionMiddleware
+
+from auth import get_current_user, verify_password
+from config import settings
+from crud import create_user, get_user_by_email
+from database import Base, engine, get_db
+from models import User
+from schemas import (
+    LoginResponse,
+    MessageResponse,
+    UserLogin,
+    UserRegister,
+    UserResponse
+)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     yield
+
 
 app = FastAPI(
     title=settings.APP_NAME,
@@ -41,3 +59,95 @@ def health_check():
         "service": settings.APP_NAME,
         "status": "ok"
     }
+
+
+@app.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["Authentication"]
+)
+def register(
+    user_data: UserRegister,
+    db: Session = Depends(get_db)
+):
+    if get_user_by_email(db, user_data.email):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email already registered"
+        )
+
+    try:
+        return create_user(db, user_data)
+
+    except IntegrityError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email already registered"
+        )
+
+
+@app.post(
+    "/login",
+    response_model=LoginResponse,
+    tags=["Authentication"]
+)
+def login(
+    credentials: UserLogin,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    user = get_user_by_email(
+        db,
+        credentials.email
+    )
+
+    if (
+        user is None
+        or not verify_password(
+            credentials.password,
+            user.password
+        )
+        or not user.is_active
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid login credentials"
+        )
+
+    request.session.clear()
+
+    request.session["user_id"] = user.id
+    request.session["role"] = user.role
+
+    return {
+        "message": "Login successful",
+        "user": user
+    }
+
+
+@app.post(
+    "/logout",
+    response_model=MessageResponse,
+    tags=["Authentication"]
+)
+def logout(
+    request: Request,
+    current_user: User = Depends(get_current_user)
+):
+    request.session.clear()
+
+    return {
+        "message": "Logout successful"
+    }
+
+
+@app.get(
+    "/me",
+    response_model=UserResponse,
+    tags=["Authentication"]
+)
+def get_me(
+    current_user: User = Depends(get_current_user)
+):
+    return current_user
