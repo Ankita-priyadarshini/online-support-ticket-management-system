@@ -11,6 +11,10 @@ from sqlalchemy.orm import selectinload
 from models import SupportTicket, utc_now
 from schemas import TicketCreate
 
+from cache import ticket_cache
+from logging_config import logger
+from schemas import TicketResponse
+
 def get_user_by_email(
     db: Session,
     email: str
@@ -67,19 +71,32 @@ def create_ticket(
     try:
         db.add(ticket)
         db.commit()
-        db.refresh(ticket)
-
-        return ticket
 
     except Exception:
         db.rollback()
         raise
 
+    ticket_cache.invalidate(user_id)
+
+    db.refresh(ticket)
+
+    logger.info(
+        "TICKET CREATED | ticket_id=%s | user_id=%s",
+        ticket.id,
+        user_id
+    )
+
+    return ticket
 
 def get_user_tickets(
     db: Session,
     user_id: int
-) -> list[SupportTicket]:
+) -> list[dict]:
+
+    cached_tickets = ticket_cache.get(user_id)
+
+    if cached_tickets is not None:
+        return cached_tickets
 
     statement = (
         select(SupportTicket)
@@ -90,8 +107,18 @@ def get_user_tickets(
         )
     )
 
-    return list(db.scalars(statement).all())
+    tickets = list(db.scalars(statement).all())
 
+    serialized_tickets = [
+        TicketResponse.model_validate(ticket).model_dump(
+            mode="json"
+        )
+        for ticket in tickets
+    ]
+
+    ticket_cache.set(user_id, serialized_tickets)
+
+    return serialized_tickets
 
 def get_ticket_by_id(
     db: Session,
@@ -107,6 +134,9 @@ def update_ticket(
     changes: dict
 ) -> SupportTicket:
 
+    owner_id = ticket.user_id
+    ticket_id = ticket.id
+
     try:
         for field, value in changes.items():
             setattr(ticket, field, value)
@@ -114,19 +144,30 @@ def update_ticket(
         ticket.updated_at = utc_now()
 
         db.commit()
-        db.refresh(ticket)
-
-        return ticket
 
     except Exception:
         db.rollback()
         raise
 
+    ticket_cache.invalidate(owner_id)
+
+    db.refresh(ticket)
+
+    logger.info(
+        "TICKET UPDATED | ticket_id=%s | owner_id=%s",
+        ticket_id,
+        owner_id
+    )
+
+    return ticket
 
 def delete_ticket(
     db: Session,
     ticket: SupportTicket
 ) -> None:
+
+    owner_id = ticket.user_id
+    ticket_id = ticket.id
 
     try:
         db.delete(ticket)
@@ -136,6 +177,13 @@ def delete_ticket(
         db.rollback()
         raise
 
+    ticket_cache.invalidate(owner_id)
+
+    logger.info(
+        "TICKET DELETED | ticket_id=%s | owner_id=%s",
+        ticket_id,
+        owner_id
+    )
 
 # Administrator database operations
 

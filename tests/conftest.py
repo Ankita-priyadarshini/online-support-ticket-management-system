@@ -11,6 +11,8 @@ from main import app
 from auth import hash_password
 from models import User
 
+from cache import ticket_cache
+
 @pytest.fixture
 def db_session():
     test_engine = create_engine(
@@ -51,7 +53,10 @@ def client(db_session):
 
     app.dependency_overrides[get_db] = override_get_db
 
-    test_client = TestClient(app)
+    test_client = TestClient(
+        app,
+        raise_server_exceptions=False
+    )
 
     try:
         yield test_client
@@ -147,3 +152,11 @@ def created_ticket(authenticated_client, ticket_data):
     assert response.status_code == 201
 
     return response.json()
+
+@pytest.fixture(autouse=True)
+def reset_ticket_cache():
+    ticket_cache.clear()
+
+    yield
+
+    ticket_cache.clear()

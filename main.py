@@ -43,6 +43,13 @@ from schemas import (
     AdminDashboardResponse
 )
 
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from logging_config import logger
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
@@ -70,6 +77,130 @@ app.add_middleware(
     https_only=settings.SESSION_HTTPS_ONLY
 )
 
+# Safe request context for logging
+
+def request_context(request: Request):
+    route = request.scope.get("route")
+
+    path = getattr(route, "path", "<unmatched>")
+
+    return f"{request.method} {path}"
+
+
+# HTTP exception handler
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(
+    request: Request,
+    exc: StarletteHTTPException
+):
+    log = (
+        logger.error
+        if exc.status_code >= 500
+        else logger.warning
+    )
+
+    log(
+        "HTTP ERROR | %s | status=%s",
+        request_context(request),
+        exc.status_code
+    )
+
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=exc.headers
+    )
+
+
+# Request validation exception handler
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError
+):
+    logger.warning(
+        "VALIDATION ERROR | %s | errors=%s",
+        request_context(request),
+        len(exc.errors())
+    )
+
+    safe_errors = []
+
+    for error in exc.errors():
+        safe_errors.append({
+            "loc": list(error["loc"]),
+            "msg": error["msg"],
+            "type": error["type"]
+        })
+
+    return JSONResponse(
+        status_code=422,
+        content={"detail": safe_errors}
+    )
+
+
+# Database exception handler
+
+@app.exception_handler(SQLAlchemyError)
+async def database_exception_handler(
+    request: Request,
+    exc: SQLAlchemyError
+):
+    logger.error(
+        "DATABASE ERROR | %s | exception=%s",
+        request_context(request),
+        type(exc).__name__
+    )
+
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "A database error occurred"
+        }
+    )
+
+
+# Unexpected exception handler
+
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(
+    request: Request,
+    exc: Exception
+):
+    logger.error(
+        "UNEXPECTED ERROR | %s | exception=%s",
+        request_context(request),
+        type(exc).__name__
+    )
+
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "An unexpected error occurred"
+        }
+    )
+
+
+# Successful request logging
+
+@app.middleware("http")
+async def log_successful_requests(
+    request: Request,
+    call_next
+):
+    response = await call_next(request)
+
+    if 200 <= response.status_code < 300:
+
+        logger.info(
+            "REQUEST SUCCESS | %s | status=%s",
+            request_context(request),
+            response.status_code
+        )
+
+    return response
 
 @app.get("/", tags=["Health"])
 def health_check():
@@ -96,7 +227,14 @@ def register(
         )
 
     try:
-        return create_user(db, user_data)
+        user = create_user(db, user_data)
+
+        logger.info(
+            "USER REGISTERED | user_id=%s",
+            user.id
+        )
+
+        return user
 
     except IntegrityError:
         raise HTTPException(
@@ -128,6 +266,8 @@ def login(
         )
         or not user.is_active
     ):
+        logger.warning("LOGIN FAILED | Invalid credentials")
+
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid login credentials"
@@ -137,6 +277,12 @@ def login(
 
     request.session["user_id"] = user.id
     request.session["role"] = user.role
+
+    logger.info(
+        "LOGIN SUCCESS | user_id=%s | role=%s",
+        user.id,
+        user.role
+    )
 
     return {
         "message": "Login successful",
@@ -154,6 +300,12 @@ def logout(
     current_user: User = Depends(get_current_user)
 ):
     request.session.clear()
+
+    logger.info(
+        "LOGOUT SUCCESS | user_id=%s | role=%s",
+        current_user.id,
+        current_user.role
+    )
 
     return {
         "message": "Logout successful"
@@ -387,8 +539,16 @@ def admin_update_ticket(
         mode="json"
     )
 
-    return crud.update_ticket(
+    updated_ticket = crud.update_ticket(
         db,
         ticket,
         changes
     )
+
+    logger.info(
+        "ADMIN TICKET UPDATE | admin_id=%s | ticket_id=%s",
+        current_user.id,
+        ticket_id
+    )
+
+    return updated_ticket
